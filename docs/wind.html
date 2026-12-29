@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#08191e">
+<title>风的笔迹 · 交互风场</title>
+<style>
+  :root {color-scheme:dark; --paper:#eeeae0; --mark:#fd623f; --pad:clamp(24px,4.6vw,96px)}
+  * {box-sizing:border-box}
+  body {margin:0; position:fixed; inset:0; color:var(--paper); background:#09191f;
+    font:500 clamp(14px,1.13vw,20px)/1.5 'Helvetica Neue','PingFang SC','Microsoft YaHei',sans-serif;
+    user-select:none; -webkit-user-select:none; overscroll-behavior:none}
+  canvas,.shade {position:absolute; inset:0; display:block; width:100%; height:100%}
+  canvas {touch-action:none; cursor:crosshair}
+  canvas:active {cursor:none}
+  .shade {pointer-events:none;
+    background:linear-gradient(0deg,rgba(4,16,20,.95),rgba(4,16,20,0) 22%),
+    radial-gradient(ellipse 44% 32% at 8% 4%,rgba(3,15,19,.87),rgba(3,15,19,0))}
+  header,footer {position:absolute; pointer-events:none; left:var(--pad); right:var(--pad)}
+  header {top:max(env(safe-area-inset-top),5.6vh); text-shadow:0 2px 14px #041216}
+  h1 {font:700 clamp(34px,4.7vw,94px)/1.3 'Songti SC','STSong','Noto Serif CJK SC',serif; margin:0; letter-spacing:.06em}
+  h1::after {content:''; background:var(--mark); display:inline-block; width:.16em; height:.16em; border-radius:50%; margin-inline-start:.08em}
+  #tip {margin:.75em 0 0; letter-spacing:.08em}
+  footer {bottom:max(env(safe-area-inset-bottom),5.3vh); display:flex; align-items:center; justify-content:space-between; gap:12px}
+  #state {font-variant-numeric:tabular-nums; letter-spacing:.03em}
+  #time {font:400 .95em Menlo,Consolas,monospace; margin-left:10px; color:#f8f8ee}
+  .rail {margin-top:9px; background:#eeeae045; width:clamp(150px,16vw,300px); height:2px}
+  #level {display:block; transform-origin:left; height:100%; background:var(--mark); transform:scaleX(0)}
+  nav {pointer-events:auto; display:flex; align-items:center; gap:clamp(18px,2.6vw,48px)}
+  button {touch-action:manipulation; padding:10px 0; font:inherit; color:var(--paper); border:0; background:none; cursor:pointer;
+    min-height:44px; letter-spacing:.06em; text-shadow:0 1px 5px #041216}
+  button:hover,button:focus-visible {color:#ff9477}
+  button:focus-visible {outline:1px solid currentColor; outline-offset:5px}
+  #mode {border-bottom:1px solid #eeeae070}
+  #dot {position:absolute; pointer-events:none; width:20px; height:20px; transform:translate(-50%,-50%); border-radius:100%;
+    border:3px solid var(--mark); box-shadow:0 0 0 2px #08191ec0; background:#0a181d75}
+  #dot.pressed {background:var(--mark)}
+  #dot.pressed::before {content:''; position:absolute; inset:-3px; border-radius:50%; border:1.5px solid #ff9468; animation:pulse .46s ease-out both}
+  @keyframes pulse {from {transform:scale(1)} to {transform:scale(3); opacity:0}}
+  @media (max-width:600px), (max-aspect-ratio:1/1) {
+    footer {flex-flow:column; align-items:flex-start}
+    nav {width:100%; justify-content:space-between}
+    .shade {background:linear-gradient(0deg,#051319 0%,transparent 35%,transparent 70%,#051319)}
+    .rail {width:100%}
+    .legend {width:100%}
+    #dot {width:16px; height:16px}
+  }
+  @media (prefers-reduced-motion:reduce) {#dot.pressed::before {animation:none}}
+</style>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='12' fill='%23ff6741'/%3E%3C/svg%3E">
+</head>
+<body>
+<canvas id="wind" aria-label="模拟风场，按住鼠标或用手指拖动可改变局部气流。空格键暂停，R 键重播。" role="img"></canvas>
+<div class="shade"></div>
+<div id="dot" hidden></div>
+<header>
+  <h1>风的笔迹</h1>
+  <p id="tip">按住拖动，松手看风怎么走。</p>
+</header>
+<footer>
+  <div class="legend">
+    <div><span id="state">模拟风场</span><span id="time">2.00 s</span></div>
+    <div class="rail"><i id="level"></i></div>
+  </div>
+  <nav aria-label="控制风场">
+    <button id="mode" title="使用相同手势比较松手后的两种效果">切换到初版</button>
+    <button id="replay" title="R 键重播示范">重播</button>
+    <button id="pause" title="空格暂停或继续">暂停</button>
+  </nav>
+</footer>
+<script>
+/*
+ * 风的笔迹 — deterministic, simulated vector field.  No network or weather data.
+ * Times are in seconds. Track samples are [time, normalized x, normalized y, pressed].
+ * Internally evaluate a fixed time grid, so offline captures and a real pointer share
+ * the same physics. The pressure vortex and the background current are independent.
+ */
+(() => {
+  'use strict';
+  const coast = 2;   // 秒
+  const W = 1920, H = 1080, fps = 60;
+  const {sin, cos, exp, sqrt, floor, min, max} = Math;
+  const demo = [
+    [0,.144,.684,0], [.26,.186,.641,0], [.48,.246,.613,1],
+    [.9,.346,.574,1], [1.36,.452,.446,1], [1.8,.574,.304,1],
+    [2.2,.699,.312,1], [2.6,.752,.466,1], [2.92,.706,.545,1],
+    [3.26,.658,.489,1], [3.44,.66,.46,1], [3.6,.66,.46,0],
+    [6.1,.66,.46,0], [6.6,.396,.628,1], [6.98,.452,.462,1],
+    [7.35,.584,.266,1], [7.8,.762,.296,1], [8.15,.790,.545,1],
+    [8.6,.677,.700,1], [9,.558,.568,1], [9.33,.594,.448,1],
+    [9.6,.612,.455,0], [11.6,.612,.455,0]
+  ];
+  function decay(elapsed, coast = 2) {
+    if (elapsed < 0 || !coast || elapsed + 1e-9 >= coast) return 0;
+    const k = Math.min(1, elapsed / coast);
+    return 1 - k * k * (3 - 2 * k);
+  }
+  function sample(time, track, afterglow) {
+    let i = track.length - 1;
+    while (i >= 0 && track[i][0] > time + 1e-9) i--;
+    if (i < 0) {
+      const [t,x,y] = track[0] || [0,.5,.5];
+      return {x,y,fx:x,fy:y,down:false,strength:0,age:0};
+    }
+    const a = track[i], b = track[i+1] || a;
+    const k = b === a ? 0 : max(0, (time - a[0]) / (b[0] - a[0]));
+    const x = a[1] + (b[1]-a[1])*k, y = a[2] + (b[2]-a[2])*k;
+    const down = !!a[3];
+    let j=i;
+    while (j >= 0 && !track[j][3]) j--;
+    if (j < 0) return {x,y,fx:x,fy:y,down:false,strength:0,age:0};
+    const release = down ? null : track[j+1];
+    const strength = down ? 1 : decay(time - release[0],afterglow);
+    return {x,y,fx:down?x:release[1],fy:down?y:release[2],down,strength,
+      age:down?0:time-release[0]};
+  }
+
+  // The field follows a meandering jet. Eddies of opposing curl create asymmetric folds.
+  function ribbon(x,t) {
+    return 560 - 154 * sin(.00372 * (x-650) - t*.26)
+               + 92 * sin(.0052 * x - 1.88 + t*.17)
+               + 26 * sin(.0109 * x - 2.47 - t*.61);
+  }
+  const grid = 24, cols = 103, rows = 69, margin = 240;
+  const palette = [
+    // count, line width, optical color, velocity, concentration
+    [8000,.95,'rgba(75,143,156,.22)',.82,0],
+    [5600,.88,'rgba(126,181,180,.285)',1,1],
+    [3200,.88,'rgba(168,215,205,.35)',1.16,2],
+    [1250,1.0,'rgba(241,244,223,.54)',1.04,3],
+    [600,1.32,'rgba(240,164,83,.65)',1.2,4],
+    [280,.96,'rgba(255,241,198,.66)',1.38,5]
+  ];
+  function surface(width,height) {
+    const el = document.createElement('canvas');
+    el.width=width; el.height=height;
+    return el;
+  }
+  class Wind {
+    static demo = demo;
+    static decay = decay;
+    constructor(canvas, options={}) {
+      this.canvas=canvas;
+      this.seed=options.seed ?? 73;
+      this.afterglow=options.afterglow ?? coast;
+      this.quality=options.quality ?? 1;
+      this.ctx=canvas.getContext('2d',{alpha:false});
+      this.gridX=new Float32Array(rows*cols);
+      this.gridY=new Float32Array(rows*cols);
+      this.reset();
+    }
+    cursorAt(t,track=demo) { return sample(t,track,this.afterglow); }
+    random() {
+      this.state=(Math.imul(this.state,1664525)+1013904223)>>>0;
+      return this.state/4294967296;
+    }
+    reset() {
+      const w=this.width=this.canvas.width,h=this.height=this.canvas.height;
+      this.phase=-61;
+      this.state=this.seed>>>0;
+      this.base=surface(w,h);
+      const base=this.base.getContext('2d',{alpha:false});
+      base.scale(w/W,h/H);
+      const bg=base.createLinearGradient(0,0,510,H);
+      bg.addColorStop(0,'#061014'); bg.addColorStop(.54,'#09191f'); bg.addColorStop(1,'#051218');
+      base.fillStyle=bg;base.fillRect(0,0,W,H);
+      for(const [x,y,r,col] of [[1190,488,800,'#134150'],[660,642,540,'#10292f']]) {
+        const halo=base.createRadialGradient(x,y,12,x,y,r);
+        halo.addColorStop(0,col);halo.addColorStop(1,'rgba(9,25,31,0)');
+        base.fillStyle=halo;base.fillRect(0,0,W,H);
+      }
+      this.traces=surface(w,h);
+      this.ink=this.traces.getContext('2d',{alpha:false});
+      this.ink.scale(w/W,h/H);
+      this.ink.fillStyle='black';this.ink.fillRect(0,0,W,H);
+      this.groups=palette.map(([count,width,color,speed,type])=>{
+        const n=Math.ceil(count*this.quality);
+        const a={n,width,color,speed,type,x:new Float32Array(n),y:new Float32Array(n),
+          age:new Float32Array(n),pace:new Float32Array(n)};
+        for(let i=0;i<n;i++) this.birth(a,i,-1,null,true);
+        return a;
+      });
+    }
+    birth(g,i,t,p,init=false) {
+      const r=()=>this.random();
+      let x,y;
+      const hot=p && p.strength>0 && r()<p.strength*(p.down?.205:.112);
+      if (hot) {
+        const rad=65+Math.pow(r(),1.24)*375;
+        const a=rad*.005-2.7*t+(r()<.5?3.14:0)+(r()+r()-1)*.55;
+        x=p.fx*W+cos(a)*rad; y=p.fy*H+sin(a)*rad;
+      } else {
+        x=init ? r()*(W+350)-255 : r()*(W+310)-285;
+        const j=r()+r()+r()-1.5;
+        const band=r();
+        const offset=band<.47?0:band<.7?-142:band<.85?121:305;
+        y=ribbon(x,t)+offset+j*(g.type===0?560:g.type===1?230:band<.47?92:56);
+        if (r() < (g.type===0?.55:.11)) y=r()*H;
+      }
+      g.x[i]=x;g.y[i]=y;
+      g.age[i]=(init?r():1)*(1.2+r()*2.4);
+      g.pace[i]=g.speed*(.8+r()*.4);
+    }
+    field(t) {
+      for(let i=0;i<cols;i++) {
+        const x=i*grid-margin;
+        const axis=ribbon(x,t);
+        const slope=(ribbon(x+1,t)-axis);
+        for(let j=0;j<rows;j++){
+          const y=j*grid-margin;
+          const core=(y-axis)/260;
+          const jet=1/(1+core*core);
+          const u=sin(x*.0043-y*.003-t*.31);
+          const v=cos(x*.0061+y*.005+t*.34);
+          const a=.0047*x+.0025*y+1.9*v-1.3*u+t*.44;
+          const b=.008*y-.002*x+1.2*u+.6*v-t*.52;
+          let vx=117+76*jet+45*sin(b)+18*sin(a*2.6-v*2);
+          let vy=108*slope*jet+61*cos(a)-42*sin(b)+21*cos(b*2.13+u);
+          let dx=x-927-45*sin(t*.34),dy=y-402-42*cos(t*.36);
+          let spin=1.82/(1+(dx*dx+dy*dy)/16400);
+          vx-=dy*spin;vy+=dx*spin;
+          dx=x-1490-75*cos(t*.29);dy=y-705-40*sin(t*.42);
+          spin=2.7/(1+(dx*dx+dy*dy)/14300);
+          vx+=dy*spin;vy-=dx*spin;
+          dx=x-450-30*cos(t*.33);dy=y-785-25*sin(t*.35);
+          spin=2.45/(1+(dx*dx+dy*dy)/9800);
+          vx+=dy*spin;vy-=dx*spin;
+          const q=j*cols+i;
+          this.gridX[q]=vx;this.gridY[q]=vy;
+        }
+      }
+    }
+    step(index,track) {
+      const t=index/fps;
+      const p=this.cursorAt(t,track);
+      const fx=W*p.fx,fy=H*p.fy,strength=p.strength;
+      const ink=this.ink;
+      const curlX=cos(t*2.4),curlY=sin(t*2.4);
+      const gx=this.gridX,gy=this.gridY;
+      if(index%3===0) this.field(t);
+      ink.globalCompositeOperation='source-over';
+      ink.fillStyle='rgba(0,0,0,'+(.059+strength*.026)+')';
+      ink.fillRect(0,0,W,H);
+      ink.globalCompositeOperation='lighter';
+      for (const g of this.groups){
+        ink.strokeStyle=g.color;ink.lineWidth=g.width;
+        ink.beginPath();
+        const X=g.x,Y=g.y,age=g.age,pace=g.pace;
+        for (let i=0;i<g.n;i++) {
+          let x=X[i], y=Y[i];
+          if((age[i]-=1/fps)<=0||x>W+110||x< -222||y< -185||y>H+182) {
+            this.birth(g,i,t,p);
+            continue;
+          }
+          const a=(x+margin)/grid,b=(y+margin)/grid;
+          const a0=a|0,b0=b|0,k=a0+b0*cols;
+          const da=a-a0,db=b-b0,aa=(1-da)*(1-db),ab=da*(1-db),ba=(1-da)*db,bb=da*db;
+          let vx=gx[k]*aa+gx[k+1]*ab+gx[k+cols]*ba+gx[k+cols+1]*bb;
+          let vy=gy[k]*aa+gy[k+1]*ab+gy[k+cols]*ba+gy[k+cols+1]*bb;
+          if(strength>0) {
+            const dx=x-fx,dy=y-fy,r2=dx*dx+dy*dy;
+            const hot=strength/(1+r2/61000);
+            const omega=hot*5.75/(1+r2/388000);
+            const wave=((dx*dx-dy*dy)*curlX+2*dx*dy*curlY)/(r2+4500);
+            const pull=omega*omega/(2*fps)+hot*(.64*wave+.055-1.4/(1+r2/3800));
+            vx=vx*(1-hot*.77)-dy*omega-dx*pull;
+            vy=vy*(1-hot*.77)+dx*omega-dy*pull;
+          }
+          X[i]=x+vx*pace[i]/fps;
+          Y[i]=y+vy*pace[i]/fps;
+          ink.moveTo(x,y);ink.lineTo(X[i],Y[i]);
+        }
+        ink.stroke();
+      }
+    }
+    render(t=0,track=demo) {
+      const index=Math.max(0,Math.round(t*fps));
+      if(index<this.phase || this.width!==this.canvas.width || this.height!==this.canvas.height || (this.track && track!==this.track)) this.reset();
+      this.track=track;
+      for(let j=this.phase+1;j<=index;j++) this.step(j,track);
+      this.phase=index;
+      const c=this.ctx;
+      c.globalCompositeOperation='source-over';c.drawImage(this.base,0,0);
+      c.globalCompositeOperation='lighter';c.drawImage(this.traces,0,0);
+      c.globalCompositeOperation='source-over';
+      return this.canvas;
+    }
+  }
+  window.Wind=Wind;
+})();
+
+</script>
+<script>
+(() => {
+  'use strict';
+  const id = n => document.getElementById(n);
+  const canvas=id('wind'), dot=id('dot'), state=id('state'), time=id('time'), level=id('level');
+  const pause=id('pause'), replay=id('replay'), mode=id('mode');
+  let enhanced=true, auto=true, held=null, live=true, origin=0, stable=0;
+  let blocked=0;
+  const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function dimensions() {
+    // Turn the physical frame on portrait screens to keep the vortex round.
+    const portrait = window.isPortrait = innerHeight > innerWidth;
+    const w = portrait ? innerHeight : innerWidth, h = portrait ? innerWidth : innerHeight;
+    canvas.style.width=w+'px'; canvas.style.height=h+'px';
+    canvas.style.transformOrigin='top left';
+    canvas.style.transform=portrait ? 'translateX('+innerWidth+'px) rotate(90deg)' : 'none';
+    const scale=Math.min(devicePixelRatio,1536/w,1080/h);
+    canvas.width=Math.round(w*scale); canvas.height=Math.round(h*scale);
+  }
+  function seconds() {
+    return stable + (live && !document.hidden ? (performance.now()-origin)*.001 : 0);
+  }
+  function display(t) {
+    const w=window.wind, track=window.track;
+    window.elapsed=t;
+    // On a busy or software-rendered display, skip stale physics subframes rather
+    // than endlessly accumulating work. Release and pointer timing stay on the clock.
+    const current=Math.round(t*60);
+    if (w.phase>=0 && current-w.phase>3) w.phase=current-3;
+    w.render(t,track);
+    const p=w.cursorAt(t,track);
+    dot.hidden=!(p.down || p.strength || (auto && t<.48) || (p.age>0 && p.age<.8));
+    const tx=window.isPortrait ? 1-p.y : p.x, ty=window.isPortrait ? p.x : p.y;
+    dot.style.left=(100*tx)+'%';dot.style.top=(100*ty)+'%';
+    dot.classList.toggle('pressed',p.down);
+    const released = !p.down && (p.age>0 || p.strength>0 || !auto || t>=3.6);
+    state.textContent=(enhanced?'余旋版':'初版')+' · '+(p.down?'拖动中':p.strength?'剩余时间':released?'余旋结束':'松手后');
+    const remaining=released ? Math.max(0,w.afterglow-p.age) : w.afterglow;
+    time.textContent=remaining.toFixed(2)+' s';
+    level.style.transform='scaleX('+p.strength+')';
+  }
+  function begin(play=true) {
+    if(held!==null && canvas.hasPointerCapture(held)) canvas.releasePointerCapture(held);
+    held=null; auto=true; stable=0; live=play;
+    dimensions();
+    window.track=Wind.demo.map(a=>a.slice());
+    window.wind=new Wind(canvas,{seed:73,afterglow:enhanced?2:0,quality:Math.min(.68,Math.max(.42,canvas.width*canvas.height/1769472))});
+    display(0);
+    origin=performance.now();
+    mode.textContent=enhanced?'切换到初版':'切换到余旋版';
+    pause.textContent=live?'暂停':'继续';
+  }
+  function togglePause() {
+    if(held!==null)return;
+    if(live) {stable=seconds();live=false;display(stable);}
+    else {origin=performance.now();live=true}
+    pause.textContent=live?'暂停':'继续';
+  }
+  function add(e,down) {
+    const t=seconds();
+    const x=Math.min(1,Math.max(0,e.clientX/innerWidth));
+    const y=Math.min(1,Math.max(0,e.clientY/innerHeight));
+    if(auto) {
+      while(window.track.length && window.track.at(-1)[0]>=t) window.track.pop();
+      auto=false;
+    }
+    window.track.push(window.isPortrait ? [t,y,1-x,down?1:0] : [t,x,y,down?1:0]);
+  }
+  canvas.addEventListener('pointerdown',e=>{
+    if(held!==null||e.button!==0)return;
+    if(!live) togglePause();
+    canvas.setPointerCapture(e.pointerId);
+    held=e.pointerId;add(e,true);
+  });
+  canvas.addEventListener('pointermove',e=>{
+    if(held===e.pointerId)add(e,true);
+  });
+  function lift(e) {
+    if(held===e.pointerId) {held=null;add(e,false);}
+  }
+  for(const action of ['pointerup','pointercancel','lostpointercapture']) canvas.addEventListener(action,lift);
+  document.addEventListener('visibilitychange',()=>{
+    if (document.hidden) {
+      if(held!==null) {
+        const [,x,y]=window.track.at(-1);
+        held=null;window.track.push([Math.max(window.elapsed,window.track.at(-1)[0]),x,y,0]);
+      }
+      stable=window.elapsed;
+    } else {origin=performance.now();}
+  });
+  window.addEventListener('resize',()=>{
+    clearTimeout(blocked);
+    blocked=setTimeout(()=>begin(live),150);
+  });
+  mode.addEventListener('click',()=>{enhanced=!enhanced;begin()});
+  replay.addEventListener('click',()=>begin());
+  pause.addEventListener('click',togglePause);
+  document.addEventListener('keydown',e=>{
+    if(e.repeat||e.altKey||e.ctrlKey||e.metaKey)return;
+    if(e.code==='Space'&&e.target.tagName!=='BUTTON') {e.preventDefault();togglePause();}
+    if(e.code==='KeyR') begin();
+  });
+  function frame() {
+    if(live && !document.hidden)display(seconds());
+    requestAnimationFrame(frame);
+  }
+  begin(!reduced);requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
